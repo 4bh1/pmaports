@@ -12,6 +12,7 @@ backlight management, and monochromatic black-and-white console styling.
 import base64
 import datetime
 import fcntl
+import json
 import mmap
 import os
 import signal
@@ -237,6 +238,10 @@ class StatCollector:
             "status": "Unknown",
             "vbus": False,
             "temp": 0.0,
+            "current_ma": 0,
+            "mode_raw": -1,
+            "mode_str": "",
+            "is_bypass": False,
         }
         bat_dir = "/sys/class/power_supply/battery"
         if os.path.exists(bat_dir):
@@ -261,6 +266,14 @@ class StatCollector:
                     info["temp"] = t / 10.0 if t < 1000 else t / 1000.0
             except Exception:
                 pass
+            try:
+                with open(os.path.join(bat_dir, "current_now"), "r") as f:
+                    c = int(f.read().strip())
+                    if abs(c) > 10000:
+                        c = c // 1000
+                    info["current_ma"] = c
+            except Exception:
+                pass
 
         # Check VBUS / USB power
         for pwr in ["/sys/class/power_supply/sec-fuelgauge/online",
@@ -274,6 +287,55 @@ class StatCollector:
                             break
                 except Exception:
                     pass
+
+        # Read daemon status file for accurate S2MU106 hardware status
+        status_file = "/run/s2mu106_battery.json"
+        has_daemon_status = False
+        if os.path.exists(status_file):
+            try:
+                with open(status_file, "r") as f:
+                    s2 = json.load(f)
+                if s2.get("soc_percent") is not None:
+                    info["capacity"] = int(round(s2["soc_percent"]))
+                if s2.get("voltage_mv"):
+                    info["voltage"] = int(s2["voltage_mv"])
+                if s2.get("current_ma") is not None:
+                    info["current_ma"] = int(s2["current_ma"])
+                info["mode_str"] = s2.get("mode", "")
+                info["mode_raw"] = int(s2.get("mode_raw", -1))
+                if "vbus_connected" in s2:
+                    info["vbus"] = bool(s2["vbus_connected"])
+                if info["mode_raw"] == 1 or "buck-only" in info["mode_str"]:
+                    info["is_bypass"] = True
+                has_daemon_status = True
+            except Exception:
+                pass
+
+        # Direct I2C fallback if daemon status file is unavailable
+        if not has_daemon_status and os.path.exists("/dev/i2c-0"):
+            try:
+                fd = os.open("/dev/i2c-0", os.O_RDWR)
+                try:
+                    fcntl.ioctl(fd, 0x0706, 0x3D)
+                    os.write(fd, bytes([0x18]))
+                    ctrl0 = os.read(fd, 1)[0]
+                    info["mode_raw"] = ctrl0 & 0x0F
+                    if info["mode_raw"] == 1:
+                        info["is_bypass"] = True
+
+                    fcntl.ioctl(fd, 0x0706, 0x3B)
+                    os.write(fd, bytes([0x06]))
+                    data = os.read(fd, 2)
+                    comp = (data[1] << 8) | data[0]
+                    if comp & 0x8000:
+                        info["current_ma"] = (((~comp & 0xFFFF) + 1) * 1000) >> 12
+                    else:
+                        info["current_ma"] = ((comp & 0x7FFF) * (-1000)) >> 12
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+
         if not info["vbus"] and info["status"] in ("Charging", "Full"):
             info["vbus"] = True
 
@@ -399,11 +461,31 @@ class StatCollector:
         lines.append(" BATTERY & POWER (S2MU106)")
         lines.append("---------------------------------------------")
         bat_cap = bat['capacity']
-        bat_state = bat['status']
-        vbus_str = "USB Connected" if bat['vbus'] else "On Battery"
+        curr_ma = bat['current_ma']
+        volt_mv = bat['voltage']
+        vbus = bat['vbus']
+        is_bypass = bat['is_bypass']
+        mode_raw = bat['mode_raw']
+
+        watts = abs(volt_mv * curr_ma) / 1000000.0 if volt_mv > 0 else 0.0
+
+        if is_bypass or mode_raw == 1:
+            state_str = "Idle (Bypass Mode 50-70%)"
+            rate_str = f"{curr_ma:+d} mA ({watts:.2f} W) [Bypass]"
+        elif curr_ma > 15:
+            state_str = f"Charging ({bat_cap}% -> 70%)"
+            rate_str = f"+{curr_ma} mA (+{watts:.2f} W) [Charging]"
+        elif curr_ma < -15:
+            state_str = "Discharging (On Battery)" if not vbus else "Discharging (High Load)"
+            rate_str = f"{curr_ma} mA (-{watts:.2f} W) [Discharge]"
+        else:
+            state_str = "Idle (Standby)"
+            rate_str = f"{curr_ma:+d} mA (0.00 W) [Idle]"
+
         lines.append(f" Level:   {bat_cap}%  {make_bar(bat_cap, 20)}")
-        lines.append(f" State:   {bat_state} ({vbus_str})")
-        lines.append(f" Voltage: {bat['voltage']} mV   Temp: {bat['temp']:.1f} C")
+        lines.append(f" State:   {state_str}")
+        lines.append(f" Rate:    {rate_str}")
+        lines.append(f" Voltage: {volt_mv} mV   Temp: {bat['temp']:.1f} C")
         lines.append("---------------------------------------------")
         lines.append(" SYSTEM SERVICES")
         lines.append("---------------------------------------------")
